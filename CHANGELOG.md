@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- `Candor.define` now installs `def` wrappers via `module_eval` (and aliases via `alias_method`) for identifier canonical names, using default-expression local flags and early returns instead of a closure sentinel and `.equal?` checks, falling back to `define_method` only for non-identifier canonical names in `via:` mode. This improves call-time dispatch across every benchmarked shape (up to 1.54x faster on optional positionals and 1.30x on optional keywords), removes wrapper `Binding` allocations when reserved-word optional keywords are omitted, and reduces `Candor.define` definition time by ~30% alongside O(1) lookup tables and `Symbol#name` in `Candor::Signature`.
+
 ## [0.3.0] - 2026-10-06
 
 ### Changed

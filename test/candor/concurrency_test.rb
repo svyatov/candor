@@ -99,6 +99,7 @@ class ConcurrencyTest < CandorTest
   def test_dispatch_allocates_nothing_at_or_below_the_keyword_branch_limit
     Candor.define(target, :two) { |k0: 1, k1: 2| k0 & k1 }
     Candor.define(target, :positional) { |_a, b = 1| b }
+    Candor.define(target, :reserved, body: self.class.shape("proc { |end: 5| 1 }"))
     instance = target.new
 
     # No keyword crosses either hop: both are dropped, and the body applies its own defaults.
@@ -107,6 +108,7 @@ class ConcurrencyTest < CandorTest
     assert_equal(0, allocations { instance.two(k0: 9, k1: 8) })
     assert_equal(0, allocations { instance.positional(:a) })
     assert_equal(0, allocations { instance.positional(:a, :b) })
+    assert_equal(0, allocations { instance.reserved })
   end
 
   # The one object is the Hash the render sets up — `__k = {}`, pinned as the *only* container by

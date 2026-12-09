@@ -358,6 +358,106 @@ class DefinerTest < CandorTest
     assert_empty instance.calls
   end
 
+  # Dispatch shapes installed through `Candor.define`: every optional combination, flag shadowing,
+  # reserved-word method names, non-identifier aliases, and visibility on classes with `private`.
+
+  def test_trailing_optional_positionals_distinguish_omitted_from_passed_values
+    Candor.define(target, :tri) { |a, b = :db, c = :dc| [a, b, c] }
+    instance = target.new
+
+    assert_equal [1, :db, :dc], instance.tri(1)
+    assert_equal [1, nil, :dc], instance.tri(1, nil)
+    assert_equal [1, true, false], instance.tri(1, true, false)
+  end
+
+  def test_optional_positional_followed_by_other_parameters_forwards_every_kind
+    Candor.define(target, :post_req) { |a = :da, b| [a, b] }
+    Candor.define(target, :with_rest) { |a, b = :db, *r, &blk| [a, b, r, blk&.call] }
+    Candor.define(target, :with_nokey, body: self.class.shape("proc { |a, b = :db, **nil| [a, b] }"))
+    instance = target.new
+
+    assert_equal [:da, 9], instance.post_req(9)
+    assert_equal [true, 9], instance.post_req(true, 9)
+    assert_equal [1, :db, [], :ran], instance.with_rest(1) { :ran }
+    assert_equal [1, nil, [2, 3], :ran], instance.with_rest(1, nil, 2, 3) { :ran }
+    assert_equal [1, :db], instance.with_nokey(1)
+    assert_equal [1, 2], instance.with_nokey(1, 2)
+    assert_raises(ArgumentError) { instance.with_nokey(1, k: 2) }
+  end
+
+  def test_optional_keywords_dispatch_across_branch_and_hash_modes
+    Candor.define(target, :two_kw) { |j: :dj, k: :dk| [j, k] }
+    Candor.define(target, :kw_then_req, body: self.class.shape("proc { |k0: :d0, k1:| [k0, k1] }"))
+    Candor.define(target, :kw_and_rest) { |k: :dk, **kw| [k, kw] }
+    Candor.define(target, :kw_and_blk) { |k: :dk, &blk| [k, blk&.call] }
+    Candor.define(target, :mixed) do |a, b = 1, *r, k:, c: 2, d: 3, e: 4, **kw, &blk|
+      [a, b, r, k, c, d, e, kw, blk&.call]
+    end
+    instance = target.new
+
+    assert_equal %i[dj dk], instance.two_kw
+    assert_equal [nil, true], instance.two_kw(j: nil, k: true)
+    assert_equal [:dj, false], instance.two_kw(k: false)
+    assert_equal [true, :dk], instance.two_kw(j: true)
+    assert_equal [:d0, 9], instance.kw_then_req(k1: 9)
+    assert_equal [nil, 9], instance.kw_then_req(k0: nil, k1: 9)
+    assert_equal [:dk, { z: 1 }], instance.kw_and_rest(z: 1)
+    assert_equal [nil, { z: 1 }], instance.kw_and_rest(k: nil, z: 1)
+    assert_equal(%i[dk ran], instance.kw_and_blk { :ran })
+    assert_equal([true, :ran], instance.kw_and_blk(k: true) { :ran })
+    assert_equal [1, 1, [], :req, 2, 3, 4, {}, nil], instance.mixed(1, k: :req)
+    assert_equal [1, 9, [8], :req, nil, true, false, { z: 1 }, :ran],
+                 instance.mixed(1, 9, 8, k: :req, c: nil, d: true, e: false, z: 1) { :ran }
+  end
+
+  def test_keywords_named_like_generated_flags_cannot_shadow_optional_detection
+    Candor.define(target, :flags, body: self.class.shape("proc { |__u0: 1, __u1: 2| [__u0, __u1] }"))
+    instance = target.new
+
+    assert_equal [1, 2], instance.flags
+    assert_equal [nil, true], instance.flags(__u0: nil, __u1: true)
+  end
+
+  def test_reserved_word_canonical_names_and_non_identifier_aliases_install_cleanly
+    Candor.define(target, :end) { |a = :da| a }
+    Candor.define(target, :class, via: :__call) { |a| a }
+    Candor.define(target, :greet, aliases: [:"foo bar"], via: :__call) { |a = :da| a }
+    instance = target.new
+
+    assert_equal :da, instance.send(:end)
+    assert_equal 5, instance.send(:end, 5)
+    assert_equal 7, instance.send(:class, 7)
+    assert_equal :da, instance.send(:"foo bar")
+    assert_equal 9, instance.send(:"foo bar", 9)
+  end
+
+  def test_a_wrapper_installed_onto_a_class_with_private_visibility_is_still_public
+    klass = Class.new do
+      private
+
+      Candor.define(self, :greet, aliases: [:hi]) { :ok }
+
+      def helper = :h
+    end
+
+    assert_includes klass.public_instance_methods(false), :greet
+    assert_includes klass.public_instance_methods(false), :hi
+    assert_equal :ok, klass.new.greet
+    assert_equal :ok, klass.new.hi
+  end
+
+  def test_non_identifier_canonical_with_invalid_parameter_combination_leaves_target_intact
+    Candor.define(target, :"foo bar", via: :__call) { :first }
+    before = target.instance_methods(false) + target.private_instance_methods(false)
+
+    assert_raises(ArgumentError) do
+      Candor.define(target, :"foo bar", via: :__call, parameters: [%i[rest a], %i[rest b]]) { :second }
+    end
+
+    assert_equal :first, target.new.send(:"foo bar")
+    assert_equal before, target.instance_methods(false) + target.private_instance_methods(false)
+  end
+
   private
 
   def interceptor_that_rescues_everything

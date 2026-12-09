@@ -12,10 +12,6 @@ module Candor
   #
   # @api private
   class Definer
-    # The only bodies +define_method+ accepts. A +#call+ object is not one of them, and no
-    # +source_location:+ rescues it: the refusal is about the kind, not the location.
-    BODY_KINDS = [Proc, Method, UnboundMethod].freeze
-
     # @param target [Module] the module the method is installed onto
     # @param name [Symbol] the canonical name
     # @param aliases [Array<Symbol>] further names sharing the one dispatch
@@ -26,7 +22,7 @@ module Candor
     def initialize(target, name, aliases:, via:, parameters:, source_location:, body:)
       @target = target
       @canonical = name.to_sym
-      @names = [@canonical, *aliases.map(&:to_sym)].uniq
+      @names = aliases.empty? ? [@canonical] : [@canonical, *aliases.map(&:to_sym)].uniq
       @via = via
       @parameters = parameters
       @source_location = source_location
@@ -37,15 +33,10 @@ module Candor
     # @return [Symbol] the canonical name
     def call
       validate!
-      # An overridden shape never passed Ruby's parser, so it is compiled before the first mutation: a
-      # combination {Signature.parameters!} cannot see — two rests, a duplicate keyword — must not fail once
-      # the body is already installed. A shape read from the compiled body always renders.
-      dispatch = compile(@parameters) if @parameters
-      # Definition is a boot-time operation, so one global lock is the whole answer to concurrency;
-      # the dispatch it installs takes no lock at all.
-      MONITOR.synchronize do
-        install_body
-        install(dispatch || compile(@target.instance_method(@body_name).parameters))
+      if Signature.send(:def_name?, @canonical)
+        install_def
+      else
+        install_lambda
       end
       @canonical
     end
@@ -70,8 +61,8 @@ module Candor
     # @return [void]
     # @raise [TypeError]
     def validate_body!
-      raise TypeError, kind_error unless BODY_KINDS.any? { |kind| @body.is_a?(kind) }
-      return unless @body.is_a?(Method) || @body.is_a?(UnboundMethod)
+      raise TypeError, kind_error unless @body.is_a?(Proc) || @body.is_a?(Method) || @body.is_a?(UnboundMethod)
+      return if @body.is_a?(Proc)
       # `define_method` would raise this itself — after the prior wrapper was already removed.
       raise TypeError, "#{@body.owner} is not an ancestor of #{@target}" unless @target <= @body.owner
     end
@@ -96,12 +87,12 @@ module Candor
     end
 
     # @return [Array(String, Integer), nil] the location the fabricated method will report
-    def location = @source_location || @body.source_location
+    def location = @location ||= @source_location || @body.source_location
 
     # @return [void]
     # @raise [ArgumentError]
     def validate_names!
-      offender = @names.find { |name| name.to_s.start_with?(BODY_PREFIX) }
+      offender = @names.find { |name| name.name.start_with?(BODY_PREFIX) }
       return unless offender
 
       raise ArgumentError, "#{offender.inspect} starts with the reserved prefix #{BODY_PREFIX.inspect}"
@@ -123,10 +114,10 @@ module Candor
         "methods have none, so fabricating from one takes an explicit source_location:"
     end
 
-    # +define_method+ replaces a method in place, so a re-fabrication is never observable as a missing
-    # one. Calling +remove_method+ first — the obvious way to reinstall a name — leaves it undefined for
-    # as long as the install takes, and a concurrent caller sees +NoMethodError+. Removal only ever bought
-    # silence from the +-w+ redefinition warning, so buy that here instead.
+    # +def+ and +define_method+ both replace a method in place, so a re-fabrication is never observable as
+    # a missing one. Calling +remove_method+ first — the obvious way to reinstall a name — leaves it
+    # undefined for as long as the install takes, and a concurrent caller sees +NoMethodError+. Removal
+    # only ever bought silence from the +-w+ redefinition warning, so buy that here instead.
     #
     # +$VERBOSE+ is process-global, and that is the ceiling: {MONITOR} serializes fabricators, so two of
     # them cannot interleave these assignments, but a thread warning about something else while one holds
@@ -147,6 +138,50 @@ module Candor
     def install_body
       silently { @target.define_method(@body_name, @body) }
       @target.send(:private, @body_name)
+    end
+
+    # Installs a real ISEQ +def+ wrapper when the canonical name is legal after +def+, avoiding closure
+    # and +BMETHOD+ overhead. An overridden shape never passed Ruby's parser, so its syntax is checked
+    # before the first mutation.
+    #
+    # @return [void]
+    def install_def
+      source = render_def(@parameters) if @parameters
+      Signature.send(:check_syntax!, source, @parameters) if source
+      # Definition is a boot-time operation, so one global lock is the whole answer to concurrency;
+      # the dispatch it installs takes no lock at all.
+      MONITOR.synchronize do
+        install_body
+        install_def_methods(source || render_def(@target.instance_method(@body_name).parameters))
+      end
+    end
+
+    # Fallback for non-identifier canonical names in interceptor mode (e.g. +:"foo bar"+), which Ruby's
+    # +def+ syntax cannot spell directly.
+    #
+    # @return [void]
+    def install_lambda
+      dispatch = compile(@parameters) if @parameters
+      MONITOR.synchronize do
+        install_body
+        install(dispatch || compile(@target.instance_method(@body_name).parameters))
+      end
+    end
+
+    # @param shape [Array<Array>]
+    # @return [String] single-line +def+ source
+    def render_def(shape)
+      Signature.send(:render_def, shape, def_name: @canonical, name: @via ? @canonical : @body_name, via: @via)
+    end
+
+    # @param source [String]
+    # @return [void]
+    def install_def_methods(source)
+      aliases = @names.drop(1)
+      silently do
+        @target.module_eval(source, *location)
+        aliases.each { |name| @target.alias_method(name, @canonical) }
+      end
     end
 
     # @param shape [Array<Array>]

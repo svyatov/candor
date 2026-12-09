@@ -7,8 +7,8 @@ source location.
   `ruby-head`.
 - **Every shape Ruby can express.** All eight parameter kinds wrap at full fidelity, including `end:`,
   `it`, `_1`, `**nil` and destructuring. There is no degraded fallback.
-- **Faster than the `|*args, **kwargs|` wrapper it replaces.** 52 ns and zero allocations per call
-  against 122 ns and two, on the no-argument shape. Full table below.
+- **Faster than the `|*args, **kwargs|` wrapper it replaces.** 44 ns and zero allocations per call
+  against 102 ns and two, on the no-argument shape. Full table below.
 - **RBS signatures shipped.** `sig/` declares the public API, and the test suite pins it against the
   code in both directions.
 
@@ -196,26 +196,27 @@ hand-written method of the same name is replaced cleanly; an inherited one is sh
 
 ## Benchmarks
 
-`bundle exec rake bench`, on ruby 4.0.5 (arm64-darwin23). Nanoseconds per call, lower is better; the
+`bundle exec rake bench`, on ruby 4.0.10 (arm64-darwin25). Nanoseconds per call, lower is better; the
 optional-argument rows carry a few percent of noise.
 
 | shape | candor | hand-written wrapper | bare method | variadic wrapper |
 |---|---|---|---|---|
-| no arguments | 52 ns · 0 alloc | 47 ns · 0 | 27 ns · 0 | 122 ns · 2 |
-| required + optional, omitted | 107 ns · 0 alloc | 82 ns · 0 | 43 ns · 0 | 140 ns · 2 |
-| required + optional, passed | 81 ns · 0 alloc | 63 ns · 0 | 36 ns · 0 | 149 ns · 2 |
-| two optional keywords | 112 ns · 0 alloc | 79 ns · 0 | 46 ns · 0 | 170 ns · 2 |
-| three optional keywords | 251 ns · 1 alloc | 99 ns · 0 | 46 ns · 0 | 185 ns · 2 |
+| no arguments | 44 ns · 0 alloc | 44 ns · 0 | 26 ns · 0 | 102 ns · 2 |
+| required + optional, omitted | 63 ns · 0 alloc | 59 ns · 0 | 35 ns · 0 | 114 ns · 2 |
+| required + optional, passed | 56 ns · 0 alloc | 56 ns · 0 | 31 ns · 0 | 118 ns · 2 |
+| two optional keywords | 101 ns · 0 alloc | 78 ns · 0 | 40 ns · 0 | 143 ns · 2 |
+| three optional keywords | 206 ns · 1 alloc | 86 ns · 0 | 45 ns · 0 | 152 ns · 2 |
 
 - **hand-written wrapper** is the ceiling: a real `def` with the same signature forwarding to the same
   private body, with the defaults hard-coded. It is what you would write by hand if you knew the shape
-  *and* the default expressions. Candor is within ~10-40% of it, and allocates the same nothing.
+  *and* the default expressions. Candor matches it on no-argument and passed-optional calls, stays within
+  ~7-30% on the remaining unhashed shapes, and allocates the same nothing.
 - **bare method** is a single `def` doing the work inline. It is roughly twice as fast as any wrapper,
   because it is one method call rather than two. That is the price of wrapping at all, not of candor.
 - **variadic wrapper** is the `|*args, **kwargs, &block|` retreat: slower than candor on every shape
   below the keyword branch limit, faster on the hashed one, and dishonest about its signature everywhere.
 
-Definition time is ~40 µs per fabricated method (one `eval`) against ~1.3 µs for a bare
+Definition time is ~26 µs per fabricated method (one `eval`) against ~1.0 µs for a bare
 `define_method`. It runs once, at boot.
 
 ## What it is not
