@@ -34,13 +34,13 @@ module Candor
       __ENCODING__ __FILE__ __LINE__ alias and begin break case class def do else elsif end ensure
       false for if in module next nil not or redo rescue retry return self super then true undef
       unless until when while yield
-    ].freeze
+    ].to_h { |word| [word, true] }.freeze
 
     # Kinds whose reported name is the calling convention and must be preserved.
-    NAMED_KINDS = %i[keyreq key].freeze
+    NAMED_KINDS = { keyreq: true, key: true }.freeze
 
     # Kinds that may have to be dropped from the forwarded arguments, so the body applies its own default.
-    OPTIONAL_KINDS = %i[opt key].freeze
+    OPTIONAL_KINDS = { opt: true, key: true }.freeze
 
     # The generated local's name, after the collision-free prefix and before the parameter's index.
     SUFFIXES = { req: "p", opt: "p", rest: "r", keyrest: "kr", block: "b" }.freeze
@@ -49,15 +49,11 @@ module Candor
     # the sites, so four is where a shape nobody writes stops paying for one everybody does.
     KEYWORD_BRANCH_LIMIT = 2
 
-    # The lambda's parameter declaration, per kind: the name, then the sentinel. Filled with `sub`, not
-    # `%`: +:nokey+ takes neither, and `format` warns about the unused arguments under +-w+.
-    DECLARATIONS = {
-      req: "%s", opt: "%s = %s", rest: "*%s", keyreq: "%s:", key: "%s: %s",
-      keyrest: "**%s", nokey: "**nil", block: "&%s"
-    }.freeze
-
     # Every kind +Method#parameters+ can emit, and the only ones {render} accepts.
-    KINDS = DECLARATIONS.keys.freeze
+    KINDS = %i[req opt rest keyreq key keyrest nokey block].freeze
+
+    # O(1) lookup table backing {KINDS}.
+    VALID_KINDS = KINDS.to_h { |kind| [kind, true] }.freeze
 
     # A name the generated source may call with parentheses. Operators, spaces and everything else a
     # +Symbol+ can hold are rejected before they reach +eval+.
@@ -68,7 +64,7 @@ module Candor
     KEYWORD_NAME = /\A[a-zA-Z_][a-zA-Z0-9_]*\z/
 
     # Names Ruby reserves for the numbered block parameters; +->(_1: 1) {}+ is a +SyntaxError+.
-    NUMBERED_PARAMETERS = (1..9).map { |i| "_#{i}" }.freeze
+    NUMBERED_PARAMETERS = (1..9).to_h { |i| ["_#{i}", true] }.freeze
 
     # The line numbers +eval+ takes: its +lineno+ is a C +int+, and one outside this range is a
     # +RangeError+ from inside {compile} rather than an +ArgumentError+ from its gate.
@@ -78,7 +74,7 @@ module Candor
     # against {compile}, {render}, {method_name!}, {parameters!} and {source_location!} — which raise — not
     # against the patterns and tables they are written in terms of. Only {KINDS} and {KEYWORD_BRANCH_LIMIT}
     # name something a caller has to know to use the compiler, so only those two stay public.
-    private_constant :RESERVED_WORDS, :NAMED_KINDS, :OPTIONAL_KINDS, :SUFFIXES, :DECLARATIONS,
+    private_constant :RESERVED_WORDS, :NAMED_KINDS, :OPTIONAL_KINDS, :SUFFIXES, :VALID_KINDS,
                      :METHOD_NAME, :KEYWORD_NAME, :NUMBERED_PARAMETERS, :LINE_RANGE
 
     class << self
@@ -99,7 +95,7 @@ module Candor
         # {parameters!} sees one entry at a time; only the parser sees the combination — two rests, a
         # duplicate keyword, a block before a positional. A +SyntaxError+ is a +ScriptError+, which a
         # consumer's +rescue+ never catches.
-        raise ArgumentError, "malformed parameters: #{parameters.inspect} (#{e.message.lines.first.strip})"
+        raise ArgumentError, syntax_error_message(parameters, e)
       end
 
       # @param parameters [Array<Array>]
@@ -116,15 +112,15 @@ module Candor
       # @return [Symbol] the name
       # @raise [ArgumentError] unless the name can be called with parentheses
       def method_name!(name)
-        string = name.to_s
+        string = name.is_a?(Symbol) ? name.name : name.to_s
         # +:class+ is callable on a receiver and useless here: the generated source calls the site bare,
         # and a bare +class(…)+ is a +SyntaxError+. Say that, rather than "not a callable method name".
-        if RESERVED_WORDS.include?(string)
+        if RESERVED_WORDS.key?(string)
           raise ArgumentError, "#{name.inspect} is a reserved word: the generated source would call it bare"
         end
         raise ArgumentError, "not a callable method name: #{name.inspect}" unless METHOD_NAME.match?(string)
 
-        string.to_sym
+        name.is_a?(Symbol) ? name : string.to_sym
       end
 
       # A parameter shape reaching {render} from a consumer's override never passed Ruby's parser, so
@@ -163,13 +159,52 @@ module Candor
 
       private
 
+      # Whether +name+ is legal directly after +def+ in generated source. Reserved words qualify in
+      # Ruby (+def end()+ is legal), while spaces and operators do not.
+      #
+      # @param name [Symbol]
+      # @return [Boolean]
+      def def_name?(name) = METHOD_NAME.match?(name.name)
+
+      # Renders a single-line +def+ wrapper for {Definer} after inputs have already passed the gates.
+      #
+      # @param parameters [Array<Array>]
+      # @param def_name [Symbol]
+      # @param name [Symbol]
+      # @param via [Symbol, nil]
+      # @return [String]
+      def render_def(parameters, def_name:, name:, via: nil)
+        instance = allocate
+        instance.send(:setup, parameters, (via || name).to_sym, via ? name.to_sym.inspect : nil)
+        instance.send(:def_source, def_name.name)
+      end
+
+      # Verifies that rendered +def+ source parses without installing it onto any target.
+      #
+      # @param source [String]
+      # @param parameters [Array<Array>]
+      # @return [void]
+      # @raise [ArgumentError]
+      def check_syntax!(source, parameters)
+        RubyVM::InstructionSequence.compile(source)
+      rescue SyntaxError => e
+        raise ArgumentError, syntax_error_message(parameters, e)
+      end
+
+      # @param parameters [Array<Array>]
+      # @param error [SyntaxError]
+      # @return [String]
+      def syntax_error_message(parameters, error)
+        "malformed parameters: #{parameters.inspect} (#{error.message.lines.first.strip})"
+      end
+
       # @param entry [Object]
       # @return [Boolean]
       def valid_entry?(entry)
-        return false unless entry.is_a?(Array) && KINDS.include?(entry.first)
+        return false unless entry.is_a?(Array) && VALID_KINDS.key?(entry.first)
 
         case entry.size
-        when 1 then !NAMED_KINDS.include?(entry.first)
+        when 1 then !NAMED_KINDS.key?(entry.first)
         when 2 then valid_name?(entry.first, entry[1])
         else false
         end
@@ -183,10 +218,10 @@ module Candor
       # @return [Boolean]
       def valid_name?(kind, name)
         return false unless name.is_a?(Symbol)
-        return true unless NAMED_KINDS.include?(kind)
+        return true unless NAMED_KINDS.key?(kind)
 
-        string = name.to_s
-        KEYWORD_NAME.match?(string) && !NUMBERED_PARAMETERS.include?(string)
+        string = name.name
+        KEYWORD_NAME.match?(string) && !NUMBERED_PARAMETERS.key?(string)
       end
     end
 
@@ -195,15 +230,7 @@ module Candor
     # @param via [Symbol, nil]
     def initialize(parameters, name, via = nil)
       self.class.parameters!(parameters)
-      @target = self.class.method_name!(via || name)
-      # With an interceptor the canonical name leads the argument list, as a literal rather than a free
-      # variable a keyword could capture.
-      @literal = via ? name.to_sym.inspect : nil
-      @prefix = collision_free_prefix(parameters)
-      @unset = "#{@prefix}u"
-      @hash = "#{@prefix}k"
-      @entries = entries(parameters)
-      @optionals = @entries.select { |entry| OPTIONAL_KINDS.include?(entry.first) }
+      setup(parameters, self.class.method_name!(via || name), via ? name.to_sym.inspect : nil)
     end
 
     # The sentinel marking an unpassed optional is a local, not a constant: +Module#const_get+ pierces
@@ -216,9 +243,41 @@ module Candor
     private
 
     # @param parameters [Array<Array>]
-    # @return [Array<Array(Symbol, String)>] each kind paired with the local the lambda gives it
+    # @param target [Symbol]
+    # @param literal [String, nil]
+    # @return [void]
+    def setup(parameters, target, literal)
+      @target = target
+      # With an interceptor the canonical name leads the argument list, as a literal rather than a free
+      # variable a keyword could capture.
+      @literal = literal
+      @prefix = collision_free_prefix(parameters)
+      @unset = "#{@prefix}u"
+      @hash = "#{@prefix}k"
+      @entries = entries(parameters)
+      @optionals = @entries.select { |entry| OPTIONAL_KINDS.key?(entry.first) }
+    end
+
+    # Renders a single-line +def+ wrapper using default-expression flags and early returns instead of a
+    # closure sentinel. Because nothing closes over an outer local, {Definer} installs an ISEQ method.
+    #
+    # @param def_name [String]
+    # @return [String]
+    def def_source(def_name)
+      keywords = @optionals.select { |entry| entry.first == :key }
+      hash = keywords.size > KEYWORD_BRANCH_LIMIT
+      early = early_return_indices(hash)
+      "def #{def_name}(#{def_declarations(early)}); #{def_dispatch(early, keywords, hash)}; end"
+    end
+
+    # @param parameters [Array<Array>]
+    # @return [Array<Array(Symbol, String, Integer)>] each kind paired with its local and index
     def entries(parameters)
-      parameters.each_with_index.map { |(kind, given), index| [kind, local(kind, given, index)] }
+      index = -1
+      parameters.map do |kind, given|
+        index += 1
+        [kind, local(kind, given, index), index]
+      end
     end
 
     # No keyword name starts with the returned prefix, so no generated local can be shadowed by one.
@@ -226,21 +285,112 @@ module Candor
     # @param parameters [Array<Array>]
     # @return [String]
     def collision_free_prefix(parameters)
-      keywords = parameters.filter_map { |kind, given| given.to_s if NAMED_KINDS.include?(kind) }
-      prefix = "__"
-      prefix += "_" while keywords.any? { |keyword| keyword.start_with?(prefix) }
-      prefix
+      prefix = +"__"
+      parameters.each do |kind, given|
+        next unless NAMED_KINDS.key?(kind)
+
+        keyword = given.name
+        prefix << "_" while keyword.start_with?(prefix)
+      end
+      prefix.freeze
     end
 
     # @param kind [Symbol]
     # @param given [Symbol, nil]
     # @param index [Integer]
     # @return [String]
-    def local(kind, given, index) = NAMED_KINDS.include?(kind) ? given.to_s : "#{@prefix}#{SUFFIXES[kind]}#{index}"
+    def local(kind, given, index) = NAMED_KINDS.key?(kind) ? given.name : "#{@prefix}#{SUFFIXES[kind]}#{index}"
 
     # @return [String] the lambda's parameter list
     def declarations
-      @entries.map { |kind, name| DECLARATIONS[kind].sub("%s", name).sub("%s", @unset) }.join(", ")
+      @entries.map { |kind, name, _| lambda_declaration(kind, name) }.join(", ")
+    end
+
+    # @param kind [Symbol]
+    # @param name [String]
+    # @return [String]
+    def lambda_declaration(kind, name)
+      case kind
+      when :opt then "#{name} = #{@unset}"
+      when :key then "#{name}: #{@unset}"
+      else base_declaration(kind, name)
+      end
+    end
+
+    # @param early [Hash{Integer => true}]
+    # @return [String] the +def+'s parameter list
+    def def_declarations(early)
+      @entries.map { |entry| def_declaration(entry, early) }.join(", ")
+    end
+
+    # @param entry [Array(Symbol, String, Integer)]
+    # @param early [Hash{Integer => true}]
+    # @return [String]
+    def def_declaration(entry, early)
+      kind, name, index = entry
+      case kind
+      when :opt then "#{name} = #{opt_default(entry, early[index])}"
+      when :key then "#{name}: #{key_default(entry, early[index])}"
+      else base_declaration(kind, name)
+      end
+    end
+
+    # @param kind [Symbol]
+    # @param name [String]
+    # @return [String]
+    def base_declaration(kind, name)
+      case kind
+      when :req then name
+      when :rest then "*#{name}"
+      when :keyreq then "#{name}:"
+      when :keyrest then "**#{name}"
+      when :nokey then "**nil"
+      when :block then "&#{name}"
+      end
+    end
+
+    # @param entry [Array(Symbol, String, Integer)]
+    # @param early [Boolean, nil]
+    # @return [String]
+    def opt_default(entry, early)
+      return "(#{flag(entry)} = true)" unless early
+
+      "(return #{call(@entries[0...entry[2]], false)} if true)"
+    end
+
+    # @param entry [Array(Symbol, String, Integer)]
+    # @param early [Boolean, nil]
+    # @return [String]
+    def key_default(entry, early)
+      return "(#{flag(entry)} = true)" unless early
+
+      "(return #{branch(@optionals[0...-1], [entry], false, flags: true)} if true)"
+    end
+
+    # Parameters in Ruby initialize left to right, so an optional can return early from its default
+    # expression only when every parameter needed by the omitted call site is already bound to its left.
+    #
+    # @param hash [Boolean]
+    # @return [Hash{Integer => true}]
+    def early_return_indices(hash)
+      early = {}
+      if !hash && @entries.last&.first == :key
+        early[@entries.size - 1] = true
+      else
+        trailing_opt_indices(early)
+      end
+      early
+    end
+
+    # @param early [Hash{Integer => true}]
+    # @return [void]
+    def trailing_opt_indices(early)
+      index = @entries.size - 1
+      index -= 1 while index >= 0 && @entries[index].first == :nokey
+      while index >= 0 && @entries[index].first == :opt
+        early[index] = true
+        index -= 1
+      end
     end
 
     # An optional's default expression is unrecoverable from +parameters+, so an unpassed optional is
@@ -262,51 +412,77 @@ module Candor
       statements.join("; ")
     end
 
+    # @param early [Hash{Integer => true}]
+    # @param keywords [Array<Array(Symbol, String, Integer)>]
+    # @param hash [Boolean]
+    # @return [String] the +def+'s body
+    def def_dispatch(early, keywords, hash)
+      remaining = early.empty? ? @optionals : @optionals.reject { |entry| early[entry[2]] }
+      return branch(remaining, [], false, flags: true) unless hash
+
+      statements = keyword_setup(flags: true)
+      statements << branch(remaining - keywords, [], true, flags: true)
+      statements.join("; ")
+    end
+
     # Ruby fills optional positionals left to right, so an unpassed one guarantees every optional
     # positional after it went unpassed too. The states are a chain of +n + 1+ call sites, not the
     # +2**n+ a subset would need.
     #
-    # @param optionals [Array<Array(Symbol, String)>] those still to be decided
-    # @param dropped [Array<Array(Symbol, String)>] those already known unpassed
+    # @param optionals [Array<Array(Symbol, String, Integer)>] those still to be decided
+    # @param dropped [Array<Array(Symbol, String, Integer)>] those already known unpassed
     # @param hash [Boolean]
+    # @param flags [Boolean]
     # @return [String] a call site, or a ternary choosing between two of them
-    def branch(optionals, dropped, hash)
+    def branch(optionals, dropped, hash, flags: false)
       return call(@entries - dropped, hash) if optionals.empty?
 
       first, *rest = optionals
       trailing = first.first == :opt ? rest.select { |entry| entry.first == :opt } : []
-      unpassed = branch(rest - trailing, dropped + [first] + trailing, hash)
-      "#{@unset}.equal?(#{value(first)}) ? #{unpassed} : #{branch(rest, dropped, hash)}"
+      unpassed = branch(rest - trailing, dropped + [first] + trailing, hash, flags: flags)
+      passed = branch(rest, dropped, hash, flags: flags)
+      "#{unset_check(first, flags)} ? #{unpassed} : #{passed}"
     end
+
+    # @param entry [Array(Symbol, String, Integer)]
+    # @param flags [Boolean]
+    # @return [String]
+    def unset_check(entry, flags) = flags ? flag(entry) : "#{@unset}.equal?(#{value(entry)})"
+
+    # @param entry [Array(Symbol, String, Integer)]
+    # @return [String]
+    def flag(entry) = "#{@prefix}u#{entry[2]}"
 
     # The target takes parentheses and, usually, an argument — neither of which a local of the same name
     # can shadow.
     #
-    # @param entries [Array<Array(Symbol, String)>]
+    # @param entries [Array<Array(Symbol, String, Integer)>]
     # @param hash [Boolean]
     # @return [String]
     def call(entries, hash) = "#{@target}(#{[*@literal, *forward(entries, hash)].join(", ")})"
 
-    # @param entry [Array(Symbol, String)]
+    # @param entry [Array(Symbol, String, Integer)]
     # @return [String] source reading that parameter's value
-    def value(entry) = entry.first == :key ? reference(entry.last) : entry.last
+    def value(entry) = entry.first == :key ? reference(entry[1]) : entry[1]
 
     # A keyrest is the accumulator rather than a source to merge in: +**+ capture already allocated a Hash the
     # lambda alone owns, and Ruby routes a declared keyword to its own parameter, never into the keyrest — so
     # seeding from it and assigning after is what +{}+ plus +update+ was, one Hash cheaper.
     #
+    # @param flags [Boolean]
     # @return [Array<String>]
-    def keyword_setup
-      keyrest = @entries.find { |kind, _name| kind == :keyrest }
-      @entries.filter_map do |kind, name|
+    def keyword_setup(flags: false)
+      keyrest = @entries.find { |kind, *| kind == :keyrest }
+      @entries.filter_map do |entry|
+        kind, name = entry
         case kind
         when :keyreq then "#{@hash}[:#{name}] = #{reference(name)}"
-        when :key then "#{@hash}[:#{name}] = #{reference(name)} unless #{@unset}.equal?(#{reference(name)})"
+        when :key then "#{@hash}[:#{name}] = #{reference(name)} unless #{unset_check(entry, flags)}"
         end
-      end.unshift("#{@hash} = #{keyrest ? keyrest.last : "{}"}")
+      end.unshift("#{@hash} = #{keyrest ? keyrest[1] : "{}"}")
     end
 
-    # @param entries [Array<Array(Symbol, String)>]
+    # @param entries [Array<Array(Symbol, String, Integer)>]
     # @param hash [Boolean]
     # @return [Array<String>] the forwarded arguments
     def forward(entries, hash)
@@ -318,10 +494,10 @@ module Candor
     # An +:opt+ appears here only on a call site that passes it: {#dispatch} drops it from the entries
     # of the call site that does not.
     #
-    # @param entries [Array<Array(Symbol, String)>]
+    # @param entries [Array<Array(Symbol, String, Integer)>]
     # @return [Array<String>] in declaration order, so a rest keeps its place among the required
     def positional_args(entries)
-      entries.filter_map do |kind, name|
+      entries.filter_map do |kind, name, _|
         case kind
         when :req, :opt then name
         when :rest then "*#{name}"
@@ -329,10 +505,10 @@ module Candor
       end
     end
 
-    # @param entries [Array<Array(Symbol, String)>]
+    # @param entries [Array<Array(Symbol, String, Integer)>]
     # @return [Array<String>]
     def keyword_args(entries)
-      entries.filter_map do |kind, name|
+      entries.filter_map do |kind, name, _|
         case kind
         when :keyreq, :key then "#{name}: #{reference(name)}"
         when :keyrest then "**#{name}"
@@ -340,15 +516,15 @@ module Candor
       end
     end
 
-    # @param entries [Array<Array(Symbol, String)>]
+    # @param entries [Array<Array(Symbol, String, Integer)>]
     # @return [Array<String>] at most one element
-    def block_arg(entries) = entries.filter_map { |kind, name| "&#{name}" if kind == :block }
+    def block_arg(entries) = entries.filter_map { |kind, name, _| "&#{name}" if kind == :block }
 
     # +binding()+, never bare +binding+: a keyword named +binding+ is a local, and a local shadows the
     # very method this reaches for.
     #
     # @param name [String] a keyword parameter's name
     # @return [String] source reading that keyword's value
-    def reference(name) = RESERVED_WORDS.include?(name) ? "binding().local_variable_get(:#{name})" : name
+    def reference(name) = RESERVED_WORDS.key?(name) ? "binding().local_variable_get(:#{name})" : name
   end
 end
