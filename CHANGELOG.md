@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-09
+
 ### Changed
 - `Candor.define` now installs `def` wrappers via `module_eval` (and aliases via `alias_method`) for identifier canonical names, using default-expression local flags and early returns instead of a closure sentinel and `.equal?` checks, falling back to `define_method` only for non-identifier canonical names in `via:` mode. This improves call-time dispatch across every benchmarked shape (up to 1.54x faster on optional positionals and 1.30x on optional keywords), removes wrapper `Binding` allocations when reserved-word optional keywords are omitted, and reduces `Candor.define` definition time by ~30% alongside O(1) lookup tables and `Symbol#name` in `Candor::Signature`.
 
@@ -36,7 +38,8 @@ The gem now ships from a tagged CI run through RubyGems trusted publishing. This
 - Fabrication is thread-safe through one global `Monitor`; call-time dispatch takes no lock and never needs one. Re-fabricating a name overwrites the wrapper and the body in place, so it is warning-free under `ruby -w`, leaves no orphaned body, and a concurrent caller sees the old method or the new one, never a `NoMethodError`. A frozen target, an unbindable `Method`/`UnboundMethod` body, a name under the reserved `Candor::BODY_PREFIX`, an uncallable `via:` and a malformed `parameters:` all raise before the target is touched.
 - `sig/` ships RBS for the public API: `Candor.define`, `Candor.body_name`, `BODY_PREFIX`, and `Candor::Signature` with `KINDS` and `KEYWORD_BRANCH_LIMIT`. Everything else is `private_constant`, which RBS cannot express and therefore does not declare.
 
-[Unreleased]: https://github.com/svyatov/candor/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/svyatov/candor/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/svyatov/candor/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/svyatov/candor/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/svyatov/candor/releases/tag/v0.2.1
 [0.2.0]: https://github.com/svyatov/candor/releases/tag/v0.2.0
